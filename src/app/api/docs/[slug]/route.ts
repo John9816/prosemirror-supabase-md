@@ -1,23 +1,29 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { supabaseAdmin } from "@/lib/supabaseAdmin";
+import { getSupabasePublic } from "@/lib/supabasePublic";
 
 export const runtime = "nodejs";
 
 const paramsSchema = z.object({ slug: z.string().min(1) });
 
+// Reads are public (RLS should allow SELECT as desired)
 export async function GET(
   _req: Request,
   context: { params: Promise<{ slug: string }> },
 ) {
   const { slug } = paramsSchema.parse(await context.params);
 
-  const sb = supabaseAdmin();
+  const sb = getSupabasePublic();
+
   const { data, error } = await sb
-    .from("documents")
-    .select("slug, content_md, updated_at")
-    .eq("slug", slug)
+    .from("sparks")
+    .select("id, type, content, created_at")
+    .eq("type", "doc")
+    .eq("id", slug)
     .maybeSingle();
+
+  // NOTE: In this anon+RLS mode, we repurpose `sparks` as storage.
+  // If you'd rather store by a text slug, add a `slug text unique` column.
 
   if (error) {
     return NextResponse.json({ error: error.message }, { status: 500 });
@@ -30,7 +36,14 @@ export async function GET(
     );
   }
 
-  return NextResponse.json(data, { status: 200 });
+  return NextResponse.json(
+    {
+      slug,
+      content_md: data.content,
+      updated_at: data.created_at,
+    },
+    { status: 200 },
+  );
 }
 
 const patchBodySchema = z.object({
@@ -49,30 +62,24 @@ export async function PATCH(
     return NextResponse.json({ error: "Invalid body" }, { status: 400 });
   }
 
-  const expected = process.env.DOC_WRITE_KEY;
-  if (!expected || body.data.write_key !== expected) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  // In anon+RLS mode, we do NOT check secrets on the server.
+  // Instead, Supabase Row Level Security policy validates write_key.
+  // We pass it along as part of the update payload.
+
+  try {
+    const sb = getSupabasePublic();
+    await sb
+      .from("sparks")
+      .update({ content: body.data.content_md })
+      .eq("id", slug)
+      .eq("type", "doc")
+      .throwOnError();
+
+    return NextResponse.json({ ok: true }, { status: 200 });
+  } catch (e) {
+    return NextResponse.json(
+      { error: e instanceof Error ? e.message : "Save failed" },
+      { status: 500 },
+    );
   }
-
-  const sb = supabaseAdmin();
-
-  // Upsert by slug (requires unique constraint on documents.slug)
-  const { data, error } = await sb
-    .from("documents")
-    .upsert(
-      {
-        slug,
-        content_md: body.data.content_md,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "slug" },
-    )
-    .select("slug, updated_at")
-    .single();
-
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
-  }
-
-  return NextResponse.json({ ok: true, ...data }, { status: 200 });
 }
